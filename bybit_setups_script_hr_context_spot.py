@@ -39,7 +39,7 @@ from bybit_spot_common import (
     get_spot_tickers,
     normalize_timeframe,
     spot_grid_parameters,
-    max_spot_grids_for_capital,
+    estimate_spot_grid_min_investment,
 )
 from optimizer_atr_sl_tp_spot import run_optimization_with_setups
 from spot_research_log import log_scanner_candidate
@@ -1081,14 +1081,22 @@ def run_scan(args):
         score = score_spot_candidate(direction, setup, last_closed, context, rs_map.get(key), cfg)
 
         grid = {}
-        capital_fit_failed = False
         base_precision = _to_float(row.get("BasePrecision"))
         base_precision_ok = (
             base_precision is not None
             and not pd.isna(base_precision)
             and base_precision > 0
         )
+
         if direction == "COMPRA" and low_setup is not None and low_setup < trigger:
+            # ==========================================================
+            # GRID TÉCNICO INTACTO
+            #
+            # O número de grids é determinado exclusivamente pela
+            # lógica técnica do setup/grid.
+            #
+            # Capital NÃO reduz mais o número de grids.
+            # ==========================================================
             grid = spot_grid_parameters(
                 entry=trigger,
                 atr=atr_m1,
@@ -1109,55 +1117,43 @@ def run_scan(args):
                 tp_extra_grids=params["tp_extra_grids"],
             )
 
-            if grid and cfg.capital_referencia_usdt > 0 and not base_precision_ok:
-                grid = {}
-                capital_fit_failed = True
-            elif grid and base_precision_ok and cfg.capital_referencia_usdt > 0:
-                fit = max_spot_grids_for_capital(
-                    lower=grid["LOWER"],
-                    upper=grid["UPPER"],
-                    technical_grids=grid["GRIDS"],
-                    min_grids=cfg.min_grids,
-                    current_price=current,
-                    base_precision=base_precision,
-                    capital_limit_usdt=cfg.capital_referencia_usdt,
-                    fee_side_pct=cfg.fee_side_pct,
-                    safety_pct=cfg.capital_grid_safety_pct,
-                )
-                if fit:
-                    technical_grids = int(grid["GRIDS"])
-                    capital_grids = int(fit["GRIDS_CAPITAL"])
-                    if capital_grids != technical_grids:
-                        grid = spot_grid_parameters(
-                            entry=trigger,
-                            atr=atr_m1,
-                            slope_pct=slope,
-                            fee_side_pct=cfg.fee_side_pct,
-                            min_net_grid_pct=params["min_net_grid_pct"],
-                            range_atr_down=cfg.range_atr_down,
-                            range_atr_up=params["range_atr_up"],
-                            sl_buffer_atr=cfg.sl_buffer_atr,
-                            tp_buffer_atr=cfg.tp_buffer_atr,
-                            min_grids=cfg.min_grids,
-                            max_grids=capital_grids,
-                            trailing_slope_pct=params["trailing_slope_pct"],
-                            low_setup=low_setup,
-                            tick_size=tick_size,
-                            sl_buffer_ticks=params["sl_buffer_ticks"],
-                            trailing_up_steps=params["trailing_up_steps"],
-                            tp_extra_grids=params["tp_extra_grids"],
-                        )
-                    if grid:
-                        grid.update(fit)
-                        grid["GRIDS"] = capital_grids
+            if grid:
+                technical_grids = int(grid["GRIDS"])
+
+                # Compatibilidade com planilhas/logs antigos.
+                # Ambos passam a representar o Grid técnico integral.
+                grid["GRIDS_TECNICOS"] = technical_grids
+                grid["GRIDS_CAPITAL"] = technical_grids
+
+                # Não existe mais teto financeiro aplicado ao Grid.
+                grid["CAPITAL_LIMIT_USDT"] = np.nan
+                grid["CAPITAL_AJUSTE_MODO"] = "GRID_TECNICO_INTACTO"
+
+                # ------------------------------------------------------
+                # Calcula o capital mínimo requerido para executar
+                # EXATAMENTE o número técnico de grids.
+                # ------------------------------------------------------
+                if base_precision_ok:
+                    est = estimate_spot_grid_min_investment(
+                        lower=grid["LOWER"],
+                        upper=grid["UPPER"],
+                        grids=technical_grids,
+                        current_price=current,
+                        base_precision=base_precision,
+                        fee_side_pct=cfg.fee_side_pct,
+                        safety_pct=cfg.capital_grid_safety_pct,
+                    )
+
+                    if est:
+                        grid.update(est)
+                        grid["CAPITAL_ESTIMATIVA_OK"] = True
+                    else:
+                        grid["CAPITAL_ESTIMATIVA_OK"] = False
                 else:
-                    grid = {}
-                    capital_fit_failed = True
+                    grid["CAPITAL_ESTIMATIVA_OK"] = False
 
         if direction == "COMPRA" and low_setup is None:
             valid, invalid_reason = False, "low_setup_indisponivel"
-        elif direction == "COMPRA" and capital_fit_failed:
-            valid, invalid_reason = False, "capital_grid_inviavel"
         elif direction == "COMPRA" and not grid:
             valid, invalid_reason = False, "grid_invalido_low_setup"
         else:

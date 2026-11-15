@@ -19,7 +19,7 @@ from bybit_spot_common import (
     get_kline,
     normalize_timeframe,
     spot_grid_parameters,
-    max_spot_grids_for_capital,
+    estimate_spot_grid_min_investment,
 )
 from bybit_setups_script_hr_context_spot import (
     capturar_contexto_spot,
@@ -890,50 +890,48 @@ def technical_revalidation(row, cfg, current_price=None):
         )
 
         if grid_now:
-            fit = max_spot_grids_for_capital(
-                lower=grid_now["LOWER"],
-                upper=grid_now["UPPER"],
-                technical_grids=grid_now["GRIDS"],
-                min_grids=cfg.min_grids,
-                current_price=current_price,
-                base_precision=base_precision,
-                capital_limit_usdt=cfg.capital_referencia_usdt,
-                fee_side_pct=cfg.fee_side_pct,
-                safety_pct=cfg.capital_grid_safety_pct,
-            )
-            if fit:
-                technical_grids = int(grid_now["GRIDS"])
-                capital_grids = int(fit["GRIDS_CAPITAL"])
-                if capital_grids != technical_grids:
-                    grid_now = spot_grid_parameters(
-                        entry=effective_trigger,
-                        atr=atr_m1,
-                        slope_pct=slope_now or 0.0,
-                        fee_side_pct=cfg.fee_side_pct,
-                        min_net_grid_pct=cfg.min_net_grid_pct,
-                        range_atr_down=cfg.range_atr_down,
-                        range_atr_up=cfg.range_atr_up,
-                        sl_buffer_atr=cfg.sl_buffer_atr,
-                        tp_buffer_atr=cfg.tp_buffer_atr,
-                        min_grids=cfg.min_grids,
-                        max_grids=capital_grids,
-                        trailing_slope_pct=cfg.slope_trailing_up_pct,
-                        low_setup=effective_low_setup,
-                        tick_size=tick_size,
-                        sl_buffer_ticks=cfg.sl_buffer_ticks,
-                        trailing_up_steps=cfg.trailing_up_steps,
-                        tp_extra_grids=cfg.tp_extra_grids,
-                    )
-                if grid_now:
-                    grid_now.update(fit)
-                    grid_now["GRIDS"] = capital_grids
+            # ==========================================================
+            # GRID TÉCNICO INTACTO
+            #
+            # A revalidação do monitor também NÃO pode reduzir grids
+            # em função de capital.
+            # ==========================================================
+            technical_grids = int(grid_now["GRIDS"])
+
+            grid_now["GRIDS_TECNICOS"] = technical_grids
+            grid_now["GRIDS_CAPITAL"] = technical_grids
+            grid_now["CAPITAL_LIMIT_USDT"] = None
+            grid_now["CAPITAL_AJUSTE_MODO"] = "GRID_TECNICO_INTACTO"
+
+            # Calcula apenas o capital requerido pelo Grid técnico.
+            if (
+                current_price is not None
+                and base_precision is not None
+                and not pd.isna(base_precision)
+                and base_precision > 0
+            ):
+                est = estimate_spot_grid_min_investment(
+                    lower=grid_now["LOWER"],
+                    upper=grid_now["UPPER"],
+                    grids=technical_grids,
+                    current_price=current_price,
+                    base_precision=base_precision,
+                    fee_side_pct=cfg.fee_side_pct,
+                    safety_pct=cfg.capital_grid_safety_pct,
+                )
+
+                if est:
+                    grid_now.update(est)
+                    grid_now["CAPITAL_ESTIMATIVA_OK"] = True
+                else:
+                    grid_now["CAPITAL_ESTIMATIVA_OK"] = False
+                    warnings.append("capital_min_indisponivel")
             else:
-                grid_now = {}
-                reasons.append("capital_grid_inviavel")
+                grid_now["CAPITAL_ESTIMATIVA_OK"] = False
+                warnings.append("capital_min_indisponivel")
 
         if not grid_now:
-            if "capital_grid_inviavel" not in reasons:
-                reasons.append("grid_atual_invalido")
+            reasons.append("grid_atual_invalido")
             technical_state = "INVALIDADO"
 
     else:
@@ -1096,12 +1094,11 @@ def build_ready_message(row, last, ctx, grid, technical_info):
         f"{entrada_line}"
         f"\nFAIXA INICIAL / GRID\n"
         f"Lower: {_fmt_price(grid.get('LOWER'))} | Upper: {_fmt_price(grid.get('UPPER'))}\n"
-        f"Grids: {_fmt_int(grid.get('GRIDS'))} "
-        f"(técnicos: {_fmt_int(grid.get('GRIDS_TECNICOS'))}) | "
+        f"Grids técnicos: {_fmt_int(grid.get('GRIDS'))} | "
         f"Intervalo: {_fmt_price(grid.get('GRID_INTERVAL_PRICE'))} | "
         f"Líq/grid est.: {_fmt_pct_value(grid.get('GRID_NET_EST_PCT'))}\n"
-        f"Capital mín. estimado: {_fmt_price(grid.get('CAPITAL_MIN_EST_USDT'))} USDT "
-        f"| Limite: {_fmt_price(grid.get('CAPITAL_LIMIT_USDT'))} USDT\n"
+        f"Capital mínimo requerido: "
+        f"{_fmt_price(grid.get('CAPITAL_MIN_EST_USDT'))} USDT\n"
         f"Modelo capital: {grid.get('CAPITAL_MODEL') or '-'}\n"
         f"\nTS retração: {_fmt_pct_value(grid.get('TS_RETRACAO_PCT'), 2)}\n"
         f"\nGatilho: {_fmt_price(trigger_now)} | Preço Atual = {_fmt_price(last)}\n"
