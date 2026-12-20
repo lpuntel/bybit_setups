@@ -128,6 +128,7 @@ class SpotContextConfig:
     capital_disponivel_usdt: float = 300.0
     capital_referencia_usdt: float = 50.0
     capital_grid_safety_pct: float = 1.0
+    capital_max_oportunidade_usdt: float = 120.0
     max_por_par: int = 1
     prealert_telegram: bool = False
     bot_watch_automatico: bool = False
@@ -147,6 +148,18 @@ def _to_float(value, default=np.nan):
         return float(value)
     except Exception:
         return default
+
+
+# === FILTRO CAPITAL MAX SPOT V1 ===
+def bloqueio_capital_oportunidade(capital_minimo, teto):
+    """Filtra a oportunidade sem modificar seus grids ou SL."""
+    minimo = _to_float(capital_minimo)
+    maximo = _to_float(teto)
+    if pd.isna(maximo) or not np.isfinite(maximo) or maximo <= 0:
+        return "capital_max_invalido"
+    if pd.isna(minimo) or not np.isfinite(minimo) or minimo <= 0:
+        return "capital_min_indisponivel"
+    return "capital_max_excedido" if minimo > maximo else ""
 
 
 def _to_int(value, default=0):
@@ -245,6 +258,7 @@ ALIASES = {
     "CAPITAL_DISPONIVEL_USDT": "capital_disponivel_usdt",
     "CAPITAL_REFERENCIA_USDT": "capital_referencia_usdt",
     "CAPITAL_GRID_SAFETY_PCT": "capital_grid_safety_pct",
+    "CAPITAL_MAX_OPORTUNIDADE_USDT": "capital_max_oportunidade_usdt",
     "MAX_POR_PAR": "max_por_par",
     "PREALERT_TELEGRAM": "prealert_telegram",
     "BOT_WATCH_AUTOMATICO": "bot_watch_automatico",
@@ -1163,6 +1177,14 @@ def run_scan(args):
                 else (False, "nao_aplicavel")
             )
 
+        bloqueio_capital = (
+            bloqueio_capital_oportunidade(
+                grid.get("CAPITAL_MIN_EST_USDT"),
+                cfg.capital_max_oportunidade_usdt,
+            )
+            if direction == "COMPRA" else ""
+        )
+
         result = {
             "Par": par,
             "Timeframe": tf,
@@ -1213,6 +1235,8 @@ def run_scan(args):
             "CLOSE_POSITION": last_closed.get("CLOSE_POSITION"),
             **score,
             **grid,
+            "BLOQUEIO_CAPITAL": bloqueio_capital,
+            "CAPITAL_MAX_OPORTUNIDADE_USDT": cfg.capital_max_oportunidade_usdt,
             "PARAMETROS_BYBIT_VALIDOS": valid,
             "PARAMETROS_BYBIT_MOTIVO": invalid_reason,
             "Último Setup Identificado": f"{status} (gatilho: {trigger:.7f})",
@@ -1220,7 +1244,7 @@ def run_scan(args):
         raw_rows.append(result)
         log_scanner_candidate(result)
 
-        if action == "GRID" and score["APROVADO_SCORE"]:
+        if action == "GRID" and score["APROVADO_SCORE"] and not bloqueio_capital:
             enviar_telegram(
                 f"SPOT GRID | {par} {tf}\n{status}\nScore={score['SCORE_TOTAL']:.1f}\n"
                 f"Range={grid.get('LOWER')} - {grid.get('UPPER')} | Grids={grid.get('GRIDS')}",
@@ -1418,6 +1442,9 @@ def _spot_decisao_final_row(row, tolerancia_pct=1.0):
 
     if sinal != "COMPRA":
         return "IGNORAR"
+
+    if _spot_text_final(row.get("BLOQUEIO_CAPITAL")):
+        return "BLOQUEADO"
 
     # Filtros finais têm precedência sobre a indicação técnica GRID.
     if hard:

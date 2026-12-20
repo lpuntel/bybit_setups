@@ -27,6 +27,7 @@ from bybit_setups_script_hr_context_spot import (
     localizar_candle_setup_compra,
     ler_config_spot,
     validar_parametros_bybit,
+    bloqueio_capital_oportunidade,
     legacy,
 )
 from spot_research_log import (
@@ -526,6 +527,16 @@ def load_candidates():
             f"Colunas ausentes em {SHEET}: {missing}"
         )
 
+# === FILTRO CAPITAL MAX MONITOR V1 ===
+    teto_capital = _float(ler_config_spot().capital_max_oportunidade_usdt)
+    if teto_capital is None or not (0 < teto_capital < float("inf")):
+        raise RuntimeError("CAPITAL_MAX_OPORTUNIDADE_USDT invalido")
+    if "CAPITAL_MIN_EST_USDT" not in df.columns:
+        df["CAPITAL_MIN_EST_USDT"] = float("nan")
+    capital_minimo = pd.to_numeric(
+        df["CAPITAL_MIN_EST_USDT"], errors="coerce"
+    )
+
     finais_monitorados = {
         "GRID_PRONTO",
         "PROXIMO_GATILHO",
@@ -546,6 +557,8 @@ def load_candidates():
         .eq("COMPRA")
         & df["APROVADO_SCORE"].apply(_bool)
         & decisao_final.isin(finais_monitorados)
+        & capital_minimo.gt(0)
+        & capital_minimo.le(teto_capital)
     )
 
     out = df.loc[mask].copy()
@@ -929,6 +942,15 @@ def technical_revalidation(row, cfg, current_price=None):
             else:
                 grid_now["CAPITAL_ESTIMATIVA_OK"] = False
                 warnings.append("capital_min_indisponivel")
+
+        if grid_now:
+            motivo_capital = bloqueio_capital_oportunidade(
+                grid_now.get("CAPITAL_MIN_EST_USDT"),
+                cfg.capital_max_oportunidade_usdt,
+            )
+            if motivo_capital:
+                reasons.append(motivo_capital)
+                technical_state = "INVALIDADO"
 
         if not grid_now:
             reasons.append("grid_atual_invalido")
